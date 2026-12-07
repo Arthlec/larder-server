@@ -115,6 +115,15 @@ pub struct PushRequest {
 pub struct PushResponse {
     /// Records that were newer than what the server had.
     pub accepted: usize,
+    /// The server's version of each record it holds otherwise than as it
+    /// was sent: because it already had one at least as recent, or because
+    /// the record was dated in the future. The device takes these versions
+    /// in place of its own; keeping its own would leave it showing a state
+    /// no other device will ever see.
+    ///
+    /// Absent from servers before 0.3.0.
+    #[serde(default)]
+    pub superseded: Vec<SyncRecordDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +138,18 @@ pub struct PullResponse {
     pub records: Vec<SyncRecordDto>,
     /// Pass this as `cursor` on the next pull.
     pub cursor: i64,
+    /// Names the database the cursor belongs to. When it differs from the
+    /// one a device last saw (a backup was restored), the device's cursor
+    /// is meaningless: it starts over from 0 and sends everything again.
+    ///
+    /// Empty from servers before 0.3.0.
+    #[serde(default)]
+    pub generation: String,
+    /// The highest change number given out so far. A device whose cursor
+    /// is above it has synced with a later state of this database than the
+    /// one now served, and starts over as well.
+    #[serde(default)]
+    pub latest: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +191,17 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&record).unwrap(),
             r#"{"kind":"pantry_item","id":"00000000-0000-0000-0000-000000000000","updated_at":42,"deleted":false,"payload":"{}"}"#
+        );
+    }
+
+    #[test]
+    fn answers_of_a_server_before_0_3_are_still_read() {
+        let push: PushResponse = serde_json::from_str(r#"{"accepted":2}"#).unwrap();
+        assert_eq!((push.accepted, push.superseded.len()), (2, 0));
+        let pull: PullResponse = serde_json::from_str(r#"{"records":[],"cursor":7}"#).unwrap();
+        assert_eq!(
+            (pull.cursor, pull.generation.as_str(), pull.latest),
+            (7, "", 0)
         );
     }
 

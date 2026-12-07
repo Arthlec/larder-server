@@ -42,27 +42,38 @@ impl UserRepository for MemUsers {
         users.push(user.clone());
         Ok(true)
     }
-    async fn set_household(&self, user_id: Uuid, household_id: Uuid) -> ServerResult<()> {
-        for user in self
-            .0
-            .lock()
-            .unwrap()
+    async fn join_household(&self, user_id: Uuid, household_id: Uuid) -> ServerResult<bool> {
+        let mut users = self.0.lock().unwrap();
+        match users
             .iter_mut()
-            .filter(|u| u.id == user_id)
+            .find(|u| u.id == user_id && u.household_id.is_none())
         {
-            user.household_id = Some(household_id);
+            Some(user) => {
+                user.household_id = Some(household_id);
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        Ok(())
     }
 }
 
 #[derive(Default)]
 pub struct MemHouseholds(Mutex<Vec<Household>>);
 
+impl MemHouseholds {
+    pub fn all(&self) -> Vec<Household> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 #[async_trait]
 impl HouseholdRepository for MemHouseholds {
     async fn insert(&self, household: &Household) -> ServerResult<()> {
         self.0.lock().unwrap().push(household.clone());
+        Ok(())
+    }
+    async fn remove(&self, id: Uuid) -> ServerResult<()> {
+        self.0.lock().unwrap().retain(|h| h.id != id);
         Ok(())
     }
     async fn find_by_id(&self, id: Uuid) -> ServerResult<Option<Household>> {
@@ -86,15 +97,21 @@ pub struct MemRecords {
 
 #[async_trait]
 impl RecordRepository for MemRecords {
-    async fn store_newer(&self, household_id: Uuid, records: &[SyncRecord]) -> ServerResult<usize> {
+    async fn store_newer(
+        &self,
+        household_id: Uuid,
+        records: &[SyncRecord],
+    ) -> ServerResult<Stored> {
         let mut rows = self.rows.lock().unwrap();
         let mut accepted = 0;
+        let mut kept = Vec::new();
         for record in records {
             let existing = rows.iter().position(|(h, s)| {
                 *h == household_id && s.record.kind == record.kind && s.record.id == record.id
             });
             let stored = existing.map(|i| rows[i].1.record.updated_at);
             if !incoming_wins(stored, record.updated_at) {
+                kept.extend(existing.map(|i| rows[i].1.record.clone()));
                 continue;
             }
             // Change numbers only ever grow, so compute the next one before
@@ -112,7 +129,15 @@ impl RecordRepository for MemRecords {
             ));
             accepted += 1;
         }
-        Ok(accepted)
+        Ok(Stored { accepted, kept })
+    }
+
+    async fn log_state(&self) -> ServerResult<LogState> {
+        let rows = self.rows.lock().unwrap();
+        Ok(LogState {
+            generation: "fake".into(),
+            latest: rows.iter().map(|(_, s)| s.seq).max().unwrap_or(0),
+        })
     }
 
     async fn changed_since(
@@ -120,6 +145,7 @@ impl RecordRepository for MemRecords {
         household_id: Uuid,
         cursor: i64,
         limit: usize,
+        max_bytes: usize,
     ) -> ServerResult<Vec<Sequenced>> {
         let mut found: Vec<Sequenced> = self
             .rows
@@ -131,6 +157,16 @@ impl RecordRepository for MemRecords {
             .collect();
         found.sort_by_key(|s| s.seq);
         found.truncate(limit);
+        let mut bytes = 0;
+        let within = found
+            .iter()
+            .take_while(|s| {
+                let fits = bytes < max_bytes;
+                bytes += s.record.payload.len();
+                fits
+            })
+            .count();
+        found.truncate(within);
         Ok(found)
     }
 }
@@ -217,6 +253,8 @@ impl PasswordHasher for FakeHasher {
         ))
     }
     async fn verify(&self, password: &str, hash: &str) -> ServerResult<bool> {
+        // Like the real hasher, it lets other requests run meanwhile.
+        tokio::task::yield_now().await;
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(self.hash(password).await? == hash)
     }
@@ -256,9 +294,9 @@ impl Clock for FakeClock {
     }
 }
 
-/// Distinct, predictable ids.
+/// Distinct, predictable ids and bytes.
 #[derive(Default)]
-pub struct CountingIds(AtomicU64);
+pub struct CountingIds(AtomicU64, AtomicU64);
 
 impl IdGenerator for CountingIds {
     fn random(&self) -> Uuid {
@@ -266,6 +304,10 @@ impl IdGenerator for CountingIds {
         // Spread the counter over the leading bytes, which is where the
         // invite code is derived from.
         Uuid::from_u128(u128::from(n).wrapping_mul(0x0123_4567_89AB_CDEF_1357_9BDF_0246_8ACE))
+    }
+    fn random_byte(&self) -> u8 {
+        // 0, 7, 14, ...: every byte value in turn, so codes differ.
+        (self.1.fetch_add(7, Ordering::SeqCst) % 256) as u8
     }
 }
 
@@ -305,7 +347,7 @@ impl Fakes {
     }
 
     pub fn sync(&self) -> SyncService {
-        SyncService::new(self.records.clone())
+        SyncService::new(self.records.clone(), self.clock.clone())
     }
 
     /// Registers a user and returns it.

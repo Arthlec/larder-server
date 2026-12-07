@@ -319,6 +319,8 @@ async fn two_members_sync_through_the_server() {
     let (_, body) = call(&app, "GET", "/sync/pull?cursor=0", Some(&bob), None).await;
     let page: PullResponse = parse(body);
     assert_eq!(page.records.len(), 2);
+    assert_eq!(page.latest, 2);
+    assert_eq!(page.generation.len(), 32);
     assert_eq!(page.records[0].id, milk);
     assert_eq!(page.records[0].kind, EntityKind::PantryItem);
     let cursor = page.cursor;
@@ -342,7 +344,12 @@ async fn two_members_sync_through_the_server() {
         Some(json!({"records": [record(milk, 20)]})),
     )
     .await;
-    assert_eq!(parse::<PushResponse>(body).accepted, 0);
+    let refused: PushResponse = parse(body);
+    assert_eq!(refused.accepted, 0);
+    // She is told at once what the household has instead.
+    assert_eq!(refused.superseded.len(), 1);
+    assert_eq!(refused.superseded[0].id, milk);
+    assert!(refused.superseded[0].deleted);
 
     // Ana sees only the change made since her cursor: the deletion.
     let (_, body) = call(
@@ -436,6 +443,30 @@ fn login_request(name: &str, password: &str, from: [u8; 4]) -> Request<Body> {
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from((from, 50000))));
     request
+}
+
+#[tokio::test]
+async fn only_a_push_may_be_large() {
+    let app = app().await;
+    let padding = "x".repeat(64 * 1024);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/auth/login",
+        None,
+        Some(json!({"username": "ana", "password": padding})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/auth/register",
+        None,
+        Some(json!({"username": "ana", "password": padding})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]

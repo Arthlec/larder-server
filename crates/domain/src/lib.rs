@@ -11,6 +11,8 @@ pub enum DomainError {
     InvalidUsername,
     #[error("password must be at least {MIN_PASSWORD_LEN} characters")]
     WeakPassword,
+    #[error("password must be at most {MAX_PASSWORD_LEN} characters")]
+    PasswordTooLong,
     #[error("household name must be 1 to {MAX_HOUSEHOLD_NAME_LEN} characters")]
     InvalidHouseholdName,
     #[error("a sync request may carry at most {MAX_BATCH} records")]
@@ -22,11 +24,22 @@ pub enum DomainError {
 }
 
 pub const MIN_PASSWORD_LEN: usize = 8;
+/// Far above any real password. Without a limit, hashing megabytes at each
+/// sign-in attempt would be a cheap way to exhaust the server.
+pub const MAX_PASSWORD_LEN: usize = 1024;
 pub const MAX_HOUSEHOLD_NAME_LEN: usize = 60;
 pub const MAX_BATCH: usize = 1000;
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
-/// Records returned by one pull.
+/// Records returned by one pull, at most.
 pub const PULL_PAGE: usize = 500;
+/// Payload bytes returned by one pull, at most (but always one record):
+/// 500 records of the largest size would otherwise be 128 MiB in one
+/// answer.
+pub const PULL_PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// How far ahead of the server's clock a record may be dated. A device
+/// clock an hour or a day off is the documented cost of last-write-wins; a
+/// record dated years ahead would win every conflict until then.
+pub const MAX_FUTURE_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
@@ -52,10 +65,10 @@ pub fn validate_username(raw: &str) -> Result<String, DomainError> {
 }
 
 pub fn validate_password(password: &str) -> Result<(), DomainError> {
-    if password.chars().count() >= MIN_PASSWORD_LEN {
-        Ok(())
-    } else {
-        Err(DomainError::WeakPassword)
+    match password.chars().count() {
+        len if len < MIN_PASSWORD_LEN => Err(DomainError::WeakPassword),
+        len if len > MAX_PASSWORD_LEN => Err(DomainError::PasswordTooLong),
+        _ => Ok(()),
     }
 }
 
@@ -67,8 +80,8 @@ pub struct Household {
 }
 
 impl Household {
-    /// `entropy` must be random; it becomes the id and the invite code.
-    pub fn new(name: &str, id: Uuid, entropy: Uuid) -> Result<Self, DomainError> {
+    /// `invite_code` comes from [`invite_code`].
+    pub fn new(name: &str, id: Uuid, invite_code: String) -> Result<Self, DomainError> {
         let name = name.trim();
         let len = name.chars().count();
         if len == 0 || len > MAX_HOUSEHOLD_NAME_LEN {
@@ -77,7 +90,7 @@ impl Household {
         Ok(Self {
             id,
             name: name.to_string(),
-            invite_code: invite_code(entropy),
+            invite_code,
         })
     }
 }
@@ -87,14 +100,22 @@ impl Household {
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 pub const INVITE_CODE_LEN: usize = 10;
 
-/// A 10-character invite code derived from random bytes (about 49 bits).
-pub fn invite_code(entropy: Uuid) -> String {
-    entropy
-        .as_bytes()
-        .iter()
-        .take(INVITE_CODE_LEN)
-        .map(|b| CODE_ALPHABET[*b as usize % CODE_ALPHABET.len()] as char)
-        .collect()
+/// A 10-character invite code (about 49 bits) from a source of random
+/// bytes, each character equally likely.
+///
+/// A byte that would favour the first letters of the alphabet (256 is not
+/// a multiple of 31) is drawn again.
+pub fn invite_code(mut random_byte: impl FnMut() -> u8) -> String {
+    let letters = CODE_ALPHABET.len();
+    let unbiased = 256 - 256 % letters;
+    let mut code = String::with_capacity(INVITE_CODE_LEN);
+    while code.len() < INVITE_CODE_LEN {
+        let byte = usize::from(random_byte());
+        if byte < unbiased {
+            code.push(CODE_ALPHABET[byte % letters] as char);
+        }
+    }
+    code
 }
 
 /// Makes a typed invite code comparable: case and spacing do not matter.
@@ -152,6 +173,14 @@ impl SyncRecord {
     }
 }
 
+impl SyncRecord {
+    /// The record dated no later than [`MAX_FUTURE_MS`] after `now_ms`.
+    pub fn not_after(mut self, now_ms: i64) -> Self {
+        self.updated_at = self.updated_at.min(now_ms.saturating_add(MAX_FUTURE_MS));
+        self
+    }
+}
+
 pub fn validate_batch(records: &[SyncRecord]) -> Result<(), DomainError> {
     if records.len() > MAX_BATCH {
         return Err(DomainError::BatchTooLarge);
@@ -198,25 +227,48 @@ mod tests {
 
     #[test]
     fn household_name_is_trimmed_and_bounded() {
-        let h = Household::new(" Home ", Uuid::nil(), Uuid::nil()).unwrap();
-        assert_eq!(h.name, "Home");
-        assert!(Household::new("  ", Uuid::nil(), Uuid::nil()).is_err());
-        assert!(Household::new(&"x".repeat(61), Uuid::nil(), Uuid::nil()).is_err());
-        assert!(Household::new(&"x".repeat(60), Uuid::nil(), Uuid::nil()).is_ok());
+        let new = |name: &str| Household::new(name, Uuid::nil(), "CODE".into());
+        assert_eq!(new(" Home ").unwrap().name, "Home");
+        assert!(new("  ").is_err());
+        assert!(new(&"x".repeat(61)).is_err());
+        assert!(new(&"x".repeat(60)).is_ok());
+    }
+
+    /// Bytes 0, 1, 2, ... 255, 0, ...
+    fn counting() -> impl FnMut() -> u8 {
+        let mut next = 0u8;
+        move || {
+            let byte = next;
+            next = next.wrapping_add(1);
+            byte
+        }
     }
 
     #[test]
     fn invite_code_has_fixed_length_and_safe_alphabet() {
-        for entropy in [Uuid::nil(), Uuid::max(), Uuid::new_v4()] {
-            let code = invite_code(entropy);
+        for code in [
+            invite_code(|| 0),
+            invite_code(|| 247),
+            invite_code(counting()),
+        ] {
             assert_eq!(code.len(), INVITE_CODE_LEN);
             assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)), "{code}");
         }
     }
 
     #[test]
-    fn different_entropy_gives_different_codes() {
-        assert_ne!(invite_code(Uuid::new_v4()), invite_code(Uuid::new_v4()));
+    fn every_letter_of_an_invite_code_is_equally_likely() {
+        // 24 codes from the bytes 0, 1, 2, ...: 240 letters, so each of the
+        // 31 comes up 7 or 8 times.
+        let mut source = counting();
+        let mut seen = [0u32; 31];
+        for _ in 0..24 {
+            for letter in invite_code(&mut source).bytes() {
+                seen[CODE_ALPHABET.iter().position(|l| *l == letter).unwrap()] += 1;
+            }
+        }
+        let (least, most) = (seen.iter().min().unwrap(), seen.iter().max().unwrap());
+        assert!(most - least <= 1, "{seen:?}");
     }
 
     #[test]
