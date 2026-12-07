@@ -65,11 +65,22 @@ impl Argon2Hasher {
         &self,
         work: impl FnOnce(Argon2<'static>) -> ServerResult<T> + Send + 'static,
     ) -> ServerResult<T> {
-        let _permit = self.permits.acquire().await.map_err(internal)?;
-        let argon = self.argon();
-        tokio::task::spawn_blocking(move || work(argon))
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
             .await
-            .map_err(internal)?
+            .map_err(internal)?;
+        let argon = self.argon();
+        // The permit goes with the work: a request that is dropped midway
+        // (client gone) leaves its hash running, and that hash must keep
+        // its place until it ends.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work(argon)
+        })
+        .await
+        .map_err(internal)?
     }
 }
 
@@ -158,6 +169,27 @@ mod tests {
         assert!(hash.starts_with("$argon2id$v=19$"));
         assert!(hasher.verify("correct horse", &hash).await.unwrap());
         assert!(!hasher.verify("wrong horse", &hash).await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hash_keeps_its_place_when_its_request_is_dropped() {
+        // Slow enough to still be running when the request is dropped.
+        let hasher = Argon2Hasher::with(Params::new(16 * 1024, 2, 1, None).unwrap());
+        let permits = hasher.permits.clone();
+        let request = tokio::spawn({
+            let hasher = hasher.clone();
+            async move { hasher.hash("pw").await }
+        });
+        while permits.available_permits() == CONCURRENT_HASHES {
+            tokio::task::yield_now().await;
+        }
+        // The client goes away; the hash, on its own thread, does not.
+        request.abort();
+        let _ = request.await;
+        assert_eq!(permits.available_permits(), CONCURRENT_HASHES - 1);
+        while permits.available_permits() < CONCURRENT_HASHES {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]

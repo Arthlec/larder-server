@@ -15,10 +15,14 @@ use larder_server_domain::{Household, RecordKind, SyncRecord, User};
 use crate::AppState;
 
 /// Enough for a full batch of ordinary records; see MAX_BATCH in the domain.
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PUSH_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Every other request is a few short fields. Sign-in and registration can
+/// be called by anyone, and each call waits for a password hash: with the
+/// push limit, a hundred waiting requests would hold gigabytes.
+const MAX_BODY_BYTES: usize = 8 * 1024;
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let small = Router::new()
         .route("/health", get(health))
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
@@ -27,10 +31,12 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(me))
         .route("/households", post(create_household))
         .route("/households/join", post(join_household))
-        .route("/sync/push", post(push))
         .route("/sync/pull", get(pull))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+    let push = Router::new()
+        .route("/sync/push", post(push))
+        .layer(DefaultBodyLimit::max(MAX_PUSH_BODY_BYTES));
+    small.merge(push).with_state(state)
 }
 
 /// Any failure, rendered as an `ErrorResponse` with a fitting status.
@@ -180,11 +186,25 @@ async fn login(
     body: Result<Json<api::Credentials>, JsonRejection>,
 ) -> ApiResult<api::TokenResponse> {
     let Json(credentials) = body?;
-    let token = state
+    let outcome = state
         .auth
         .login(&credentials.username, &credentials.password, client)
-        .await?;
-    Ok(Json(api::TokenResponse { token }))
+        .await;
+    if let Err(ServerError::TooManyAttempts { retry_after_secs }) = &outcome {
+        // So the owner can see guessing. Never the password; of the name,
+        // only what a username can be made of.
+        let name: String = credentials
+            .username
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(32)
+            .collect();
+        let from = client.map_or_else(|| "an unknown address".to_string(), |ip| ip.to_string());
+        eprintln!(
+            "sign-in refused for {name:?} from {from}: too many attempts, locked for {retry_after_secs} s"
+        );
+    }
+    Ok(Json(api::TokenResponse { token: outcome? }))
 }
 
 /// Ends this device's session. Succeeds even if it had already ended.

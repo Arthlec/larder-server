@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use larder_server_domain::lockout::LockoutPolicy;
 use larder_server_domain::session::{Session, expiry_cutoffs};
-use larder_server_domain::{User, validate_password, validate_username};
+use larder_server_domain::{MAX_PASSWORD_LEN, User, validate_password, validate_username};
 
 use crate::error::{ServerError, ServerResult};
 use crate::ports::{
@@ -61,9 +61,7 @@ impl AuthService {
         let address = client.map(address_key);
         if let Some(address) = &address {
             // Every attempt counts, successful or not, including this one.
-            limited(self.registrations.check(address, now))?;
-            self.registrations.failed(address, now);
-            limited(self.registrations.check(address, now))?;
+            limited(self.registrations.attempt_within_limit(address, now))?;
         }
         let username = validate_username(username)?;
         validate_password(password)?;
@@ -87,14 +85,27 @@ impl AuthService {
         client: Option<IpAddr>,
     ) -> ServerResult<String> {
         let now = self.ports.clock.now();
-        // The same key for any spelling of the name, valid or not.
-        let account = format!("user:{}", username.trim().to_lowercase());
+        let account = self.account_key(username);
         let address = client.map(address_key);
         // Checked before hashing, so a locked-out attempt costs nothing, and
         // answered the same whether the account exists or not.
-        limited(self.per_account.check(&account, now))?;
-        if let Some(address) = &address {
-            limited(self.per_address.check(address, now))?;
+        //
+        // The attempt is counted here too, as a failure until it succeeds:
+        // counted after hashing, a burst of simultaneous attempts would all
+        // pass this check before the first of them had failed.
+        limited(self.per_account.attempt(&account, now))?;
+        if let Some(address) = &address
+            && let Err(wait) = self.per_address.attempt(address, now)
+        {
+            // Refused for the address: not an attempt on the account.
+            self.per_account.forgive(&account);
+            return Err(ServerError::TooManyAttempts {
+                retry_after_secs: wait,
+            });
+        }
+        // No account has such a password: registration refuses it.
+        if password.chars().count() > MAX_PASSWORD_LEN {
+            return Err(ServerError::BadCredentials);
         }
 
         let user = match validate_username(username) {
@@ -110,17 +121,15 @@ impl AuthService {
             Some(user) if matches => {
                 // Only the account is cleared: signing in to one's own
                 // account must not reset the count of an address that is
-                // guessing at others.
+                // guessing at others. The address only gets this attempt
+                // back.
                 self.per_account.succeeded(&account);
+                if let Some(address) = &address {
+                    self.per_address.forgive(address);
+                }
                 self.open_session(user.id, now).await
             }
-            _ => {
-                self.per_account.failed(&account, now);
-                if let Some(address) = &address {
-                    self.per_address.failed(address, now);
-                }
-                Err(ServerError::BadCredentials)
-            }
+            _ => Err(ServerError::BadCredentials),
         }
     }
 
@@ -179,6 +188,19 @@ impl AuthService {
     pub async fn purge_expired_sessions(&self) -> ServerResult<u64> {
         let (idle, created) = expiry_cutoffs(self.ports.clock.now());
         self.ports.sessions.purge(idle, created).await
+    }
+
+    /// The key failed sign-ins are counted under: the same for any spelling
+    /// of a name. A name that is not a valid username is counted under its
+    /// hash, so that the key is short whatever was sent.
+    fn account_key(&self, username: &str) -> String {
+        match validate_username(username) {
+            Ok(name) => format!("user:{name}"),
+            Err(_) => format!(
+                "invalid:{}",
+                self.ports.tokens.hash(&username.trim().to_lowercase())
+            ),
+        }
     }
 
     async fn open_session(&self, user_id: uuid::Uuid, now: i64) -> ServerResult<String> {
@@ -362,6 +384,59 @@ mod tests {
         assert_eq!(fakes.hasher.verifications(), before);
         fakes.clock.advance(30);
         auth.login("ana", "longenough", HOME).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_simultaneous_attempts_is_limited_like_a_sequence() {
+        let fakes = Fakes::default();
+        let auth = fakes.auth(true);
+        auth.register("ana", "longenough", HOME).await.unwrap();
+        let before = fakes.hasher.verifications();
+        let mut burst = tokio::task::JoinSet::new();
+        for i in 0..12 {
+            let auth = auth.clone();
+            // The right password comes last, as a guesser's would.
+            let password = if i == 11 {
+                "longenough"
+            } else {
+                "wrongpassword"
+            };
+            burst.spawn(async move { auth.login("ana", password, HOME).await });
+        }
+        let outcomes = burst.join_all().await;
+        let refused = outcomes
+            .iter()
+            .filter(|o| matches!(o, Err(ServerError::TooManyAttempts { .. })))
+            .count();
+        assert_eq!(refused, 6);
+        assert_eq!(fakes.hasher.verifications(), before + 6);
+        assert!(outcomes.iter().all(|o| o.is_err()));
+    }
+
+    #[tokio::test]
+    async fn signing_in_does_not_use_up_the_address_allowance() {
+        let auth = Fakes::default().auth(true);
+        auth.register("ana", "longenough", HOME).await.unwrap();
+        for _ in 0..50 {
+            auth.login("ana", "longenough", HOME).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_password_is_refused_without_hashing() {
+        let fakes = Fakes::default();
+        let auth = fakes.auth(true);
+        let huge = "x".repeat(MAX_PASSWORD_LEN + 1);
+        assert_eq!(
+            auth.register("ana", &huge, HOME).await.unwrap_err(),
+            ServerError::Invalid(DomainError::PasswordTooLong)
+        );
+        let before = fakes.hasher.verifications();
+        assert_eq!(
+            auth.login("ana", &huge, HOME).await.unwrap_err(),
+            ServerError::BadCredentials
+        );
+        assert_eq!(fakes.hasher.verifications(), before);
     }
 
     #[tokio::test]

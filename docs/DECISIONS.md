@@ -60,7 +60,11 @@ A sign-in creates a session: a 256-bit random token, stored only as its SHA-256 
 
 After 5 failed sign-ins for one username, the next failure locks it for 30 seconds, doubling up to 15 minutes. The count is forgotten after 15 minutes without a failure. One address gets 20 free failures across all usernames, to stop one password from being tried against many accounts. IPv6 clients count per /64 prefix, which a client can otherwise rotate through. Account creation is limited to 10 per address per hour, since each one costs a hash.
 
-A locked attempt is refused before hashing, so it costs nothing, and answered the same way whether the account exists or not: HTTP 429 with `Retry-After`. A successful sign-in clears the username's count but not the address's, so signing in to one's own account cannot be used to keep guessing at others.
+A locked attempt is refused before hashing, so it costs nothing, and answered the same way whether the account exists or not: HTTP 429 with `Retry-After`.
+
+An attempt is counted as a failure before its password is hashed, in the same step as the check, and taken back if it succeeds. Counting once the outcome is known, the first version, let every request of a simultaneous burst pass the check before any of them had failed: the limit then only held against attempts sent one by one.
+
+Account creation counts in hours that start at the first attempt. Passwords are at most 1024 characters and a request other than a sync push at most 8 KiB, so that requests waiting for a hash cannot hold much memory. A successful sign-in clears the username's count but not the address's, so signing in to one's own account cannot be used to keep guessing at others.
 
 **Cost.** The counts are kept in memory and reset when the server restarts. Someone who can restart the server already controls it.
 

@@ -217,6 +217,8 @@ impl PasswordHasher for FakeHasher {
         ))
     }
     async fn verify(&self, password: &str, hash: &str) -> ServerResult<bool> {
+        // Like the real hasher, it lets other requests run meanwhile.
+        tokio::task::yield_now().await;
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(self.hash(password).await? == hash)
     }

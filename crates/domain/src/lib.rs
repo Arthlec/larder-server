@@ -11,6 +11,8 @@ pub enum DomainError {
     InvalidUsername,
     #[error("password must be at least {MIN_PASSWORD_LEN} characters")]
     WeakPassword,
+    #[error("password must be at most {MAX_PASSWORD_LEN} characters")]
+    PasswordTooLong,
     #[error("household name must be 1 to {MAX_HOUSEHOLD_NAME_LEN} characters")]
     InvalidHouseholdName,
     #[error("a sync request may carry at most {MAX_BATCH} records")]
@@ -22,6 +24,9 @@ pub enum DomainError {
 }
 
 pub const MIN_PASSWORD_LEN: usize = 8;
+/// Far above any real password. Without a limit, hashing megabytes at each
+/// sign-in attempt would be a cheap way to exhaust the server.
+pub const MAX_PASSWORD_LEN: usize = 1024;
 pub const MAX_HOUSEHOLD_NAME_LEN: usize = 60;
 pub const MAX_BATCH: usize = 1000;
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
@@ -52,10 +57,10 @@ pub fn validate_username(raw: &str) -> Result<String, DomainError> {
 }
 
 pub fn validate_password(password: &str) -> Result<(), DomainError> {
-    if password.chars().count() >= MIN_PASSWORD_LEN {
-        Ok(())
-    } else {
-        Err(DomainError::WeakPassword)
+    match password.chars().count() {
+        len if len < MIN_PASSWORD_LEN => Err(DomainError::WeakPassword),
+        len if len > MAX_PASSWORD_LEN => Err(DomainError::PasswordTooLong),
+        _ => Ok(()),
     }
 }
 

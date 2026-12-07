@@ -439,6 +439,30 @@ fn login_request(name: &str, password: &str, from: [u8; 4]) -> Request<Body> {
 }
 
 #[tokio::test]
+async fn only_a_push_may_be_large() {
+    let app = app().await;
+    let padding = "x".repeat(64 * 1024);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/auth/login",
+        None,
+        Some(json!({"username": "ana", "password": padding})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/auth/register",
+        None,
+        Some(json!({"username": "ana", "password": padding})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
 async fn repeated_wrong_passwords_are_answered_with_429_and_retry_after() {
     let app = app().await;
     register(&app, "ana").await;
