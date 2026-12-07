@@ -43,6 +43,7 @@ fn commands_about_a_database_refuse_to_invent_one() {
         vec!["reset-certificate"],
         vec!["revoke-sessions", "ana"],
         vec!["backup", "copy.db"],
+        vec!["new-generation"],
     ] {
         let output = run(&dir, &command);
         assert!(!output.status.success(), "{command:?}");

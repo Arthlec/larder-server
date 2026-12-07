@@ -4,14 +4,15 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use larder_server_application::error::{ServerError, ServerResult};
 use larder_server_application::ports::{
-    HouseholdRepository, RecordRepository, Sequenced, SessionRepository, UserRepository,
+    HouseholdRepository, LogState, RecordRepository, Sequenced, SessionRepository, Stored,
+    UserRepository,
 };
 use larder_server_domain::session::Session;
 use larder_server_domain::{Household, RecordKind, SyncRecord, User};
-use sqlx::Row;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
+use sqlx::{ConnectOptions, Row};
 use uuid::Uuid;
 
 use crate::tls::TlsIdentity;
@@ -41,6 +42,21 @@ fn create_private(path: &str) -> ServerResult<()> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(internal(e)),
     }
+}
+
+const NEW_GENERATION: &str =
+    "UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'generation'";
+
+fn record_from(row: &SqliteRow) -> ServerResult<SyncRecord> {
+    let kind: String = row.try_get("kind").map_err(internal)?;
+    Ok(SyncRecord {
+        kind: RecordKind::parse(&kind)
+            .ok_or_else(|| internal(format!("unknown record kind {kind}")))?,
+        id: uuid_col(row, "id")?,
+        updated_at: row.try_get("updated_at").map_err(internal)?,
+        deleted: row.try_get("deleted").map_err(internal)?,
+        payload: row.try_get("payload").map_err(internal)?,
+    })
 }
 
 impl Db {
@@ -114,6 +130,30 @@ impl Db {
         create_private(file)?;
         sqlx::query("VACUUM INTO ?1")
             .bind(file)
+            .execute(&self.pool)
+            .await
+            .map_err(internal)?;
+        // The copy is another database from here on: a server started on
+        // it must not be taken for this one by devices holding a cursor
+        // into this one's later changes.
+        let mut copy = SqliteConnectOptions::new()
+            .filename(file)
+            .connect()
+            .await
+            .map_err(internal)?;
+        sqlx::query(NEW_GENERATION)
+            .execute(&mut copy)
+            .await
+            .map_err(internal)?;
+        sqlx::Connection::close(copy).await.map_err(internal)
+    }
+
+    /// Renames this database for the devices that sync with it: each one
+    /// then forgets its cursor, takes everything again and sends everything
+    /// it has. To run after putting back a copy of the database file made
+    /// otherwise than with [`Db::backup_to`].
+    pub async fn new_generation(&self) -> ServerResult<()> {
+        sqlx::query(NEW_GENERATION)
             .execute(&self.pool)
             .await
             .map(|_| ())
@@ -297,7 +337,11 @@ impl HouseholdRepository for Db {
 
 #[async_trait]
 impl RecordRepository for Db {
-    async fn store_newer(&self, household_id: Uuid, records: &[SyncRecord]) -> ServerResult<usize> {
+    async fn store_newer(
+        &self,
+        household_id: Uuid,
+        records: &[SyncRecord],
+    ) -> ServerResult<Stored> {
         // IMMEDIATE takes SQLite's write lock at once, which serialises
         // record writes: change numbers are handed out in commit order. A
         // transaction that began by reading would be refused when it came
@@ -314,6 +358,7 @@ impl RecordRepository for Db {
                 .map_err(internal)?;
         let household = household_id.to_string();
         let mut accepted = 0;
+        let mut kept = Vec::new();
         for record in records {
             // The WHERE clause is `larder_server_domain::incoming_wins`
             // expressed in SQL, so the check and the write are one statement.
@@ -339,7 +384,20 @@ impl RecordRepository for Db {
             if result.rows_affected() == 1 {
                 seq += 1;
                 accepted += 1;
+                continue;
             }
+            // Read under the same write lock: the version that won.
+            let row = sqlx::query(
+                "SELECT kind, id, updated_at, deleted, payload FROM records
+                 WHERE household_id = ?1 AND kind = ?2 AND id = ?3",
+            )
+            .bind(&household)
+            .bind(record.kind.as_str())
+            .bind(record.id.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+            kept.push(record_from(&row)?);
         }
         sqlx::query("UPDATE meta SET value = ?1 WHERE key = 'seq'")
             .bind(seq.to_string())
@@ -347,7 +405,18 @@ impl RecordRepository for Db {
             .await
             .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
-        Ok(accepted)
+        Ok(Stored { accepted, kept })
+    }
+
+    async fn log_state(&self) -> ServerResult<LogState> {
+        let (generation, latest): (String, i64) = sqlx::query_as(
+            "SELECT (SELECT value FROM meta WHERE key = 'generation'),
+                    (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq')",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(LogState { generation, latest })
     }
 
     async fn changed_since(
@@ -355,30 +424,31 @@ impl RecordRepository for Db {
         household_id: Uuid,
         cursor: i64,
         limit: usize,
+        max_bytes: usize,
     ) -> ServerResult<Vec<Sequenced>> {
+        // `before` is the payload of the records ahead of each one: a
+        // record is returned while less than the budget precedes it, so
+        // the first one always is.
         let rows = sqlx::query(
-            "SELECT kind, id, updated_at, deleted, payload, seq FROM records
-             WHERE household_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            "SELECT kind, id, updated_at, deleted, payload, seq FROM (
+                SELECT *, SUM(length(CAST(payload AS BLOB))) OVER (ORDER BY seq)
+                          - length(CAST(payload AS BLOB)) AS before
+                FROM (SELECT * FROM records
+                      WHERE household_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3))
+             WHERE before < ?4 ORDER BY seq",
         )
         .bind(household_id.to_string())
         .bind(cursor)
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(i64::try_from(max_bytes).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
-        rows.into_iter()
+        rows.iter()
             .map(|row| {
-                let kind: String = row.try_get("kind").map_err(internal)?;
                 Ok(Sequenced {
                     seq: row.try_get("seq").map_err(internal)?,
-                    record: SyncRecord {
-                        kind: RecordKind::parse(&kind)
-                            .ok_or_else(|| internal(format!("unknown record kind {kind}")))?,
-                        id: uuid_col(&row, "id")?,
-                        updated_at: row.try_get("updated_at").map_err(internal)?,
-                        deleted: row.try_get("deleted").map_err(internal)?,
-                        payload: row.try_get("payload").map_err(internal)?,
-                    },
+                    record: record_from(row)?,
                 })
             })
             .collect()
@@ -550,10 +620,11 @@ mod tests {
         assert_eq!(
             db.store_newer(home.id, &[record(1, 10), record(2, 5)])
                 .await
-                .unwrap(),
+                .unwrap()
+                .accepted,
             2
         );
-        let changes = db.changed_since(home.id, 0, 100).await.unwrap();
+        let changes = db.changed_since(home.id, 0, 100, usize::MAX).await.unwrap();
         assert_eq!(
             changes,
             [
@@ -567,8 +638,83 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(db.changed_since(home.id, 1, 100).await.unwrap().len(), 1);
-        assert_eq!(db.changed_since(home.id, 0, 1).await.unwrap().len(), 1);
+        assert_eq!(
+            db.changed_since(home.id, 1, 100, usize::MAX)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.changed_since(home.id, 0, 1, usize::MAX)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_record_returns_the_stored_version() {
+        let db = db().await;
+        let home = a_household(&db, "A").await;
+        db.store_newer(home.id, &[record(1, 10)]).await.unwrap();
+        let stored = db
+            .store_newer(home.id, &[record(1, 9), record(2, 3)])
+            .await
+            .unwrap();
+        assert_eq!(stored.accepted, 1);
+        assert_eq!(stored.kept, [record(1, 10)]);
+    }
+
+    #[tokio::test]
+    async fn a_pull_page_stops_at_the_byte_budget_but_never_returns_nothing() {
+        let db = db().await;
+        let home = a_household(&db, "A").await;
+        let other = a_household(&db, "B").await;
+        let big = |id| SyncRecord {
+            payload: "é".repeat(50), // 100 bytes
+            ..record(id, 10)
+        };
+        db.store_newer(other.id, &[big(9)]).await.unwrap();
+        db.store_newer(home.id, &[big(1), big(2), big(3)])
+            .await
+            .unwrap();
+        let seqs = |budget| {
+            let db = db.clone();
+            async move {
+                db.changed_since(home.id, 0, 100, budget)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.seq)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(seqs(1).await, [2]);
+        assert_eq!(seqs(100).await, [2]);
+        assert_eq!(seqs(101).await, [2, 3]);
+        assert_eq!(seqs(250).await, [2, 3, 4]);
+        // The budget counts from the cursor, not from the start.
+        let rest = db.changed_since(home.id, 3, 100, 1).await.unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].seq, 4);
+    }
+
+    #[tokio::test]
+    async fn the_log_state_follows_the_counter_and_the_generation_can_be_renewed() {
+        let db = db().await;
+        let home = a_household(&db, "A").await;
+        let before = db.log_state().await.unwrap();
+        assert_eq!(before.latest, 0);
+        assert_eq!(before.generation.len(), 32);
+        db.store_newer(home.id, &[record(1, 10), record(2, 10)])
+            .await
+            .unwrap();
+        db.new_generation().await.unwrap();
+        let after = db.log_state().await.unwrap();
+        assert_eq!(after.latest, 2);
+        assert_ne!(after.generation, before.generation);
     }
 
     #[tokio::test]
@@ -582,11 +728,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                accepted == 1,
+                accepted.accepted == 1,
                 incoming_wins(Some(stored), incoming),
                 "stored {stored}, incoming {incoming}"
             );
-            let kept = db.changed_since(home.id, 0, 10).await.unwrap();
+            let kept = db.changed_since(home.id, 0, 10, usize::MAX).await.unwrap();
             assert_eq!(kept.len(), 1);
             assert_eq!(kept[0].record.updated_at, stored.max(incoming));
         }
@@ -600,7 +746,7 @@ mod tests {
             .await
             .unwrap();
         db.store_newer(home.id, &[record(1, 20)]).await.unwrap();
-        let changes = db.changed_since(home.id, 2, 10).await.unwrap();
+        let changes = db.changed_since(home.id, 2, 10, usize::MAX).await.unwrap();
         assert_eq!(
             changes,
             [Sequenced {
@@ -618,11 +764,11 @@ mod tests {
         db.store_newer(a.id, &[record(1, 10)]).await.unwrap();
         db.store_newer(b.id, &[record(1, 3)]).await.unwrap();
         assert_eq!(
-            db.changed_since(a.id, 0, 10).await.unwrap()[0].record,
+            db.changed_since(a.id, 0, 10, usize::MAX).await.unwrap()[0].record,
             record(1, 10)
         );
         assert_eq!(
-            db.changed_since(b.id, 0, 10).await.unwrap()[0].record,
+            db.changed_since(b.id, 0, 10, usize::MAX).await.unwrap()[0].record,
             record(1, 3)
         );
     }
@@ -636,7 +782,8 @@ mod tests {
         assert_eq!(
             db.store_newer(home.id, &[record(1, 10), recipe])
                 .await
-                .unwrap(),
+                .unwrap()
+                .accepted,
             2
         );
     }
@@ -775,6 +922,11 @@ mod tests {
         assert!(db.backup_to(backup.to_str().unwrap()).await.is_err());
         let restored = Db::open(backup.to_str().unwrap(), false).await.unwrap();
         assert_eq!(restored.find_by_username("ana").await.unwrap(), Some(ana));
+        // A server started on the copy is another database to the phones.
+        assert_ne!(
+            restored.log_state().await.unwrap().generation,
+            db.log_state().await.unwrap().generation
+        );
         drop((db, restored));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -802,10 +954,15 @@ mod tests {
             });
         }
         let stored: Vec<_> = writes.join_all().await;
-        assert!(stored.iter().all(|s| *s == Ok(1)), "{stored:?}");
+        assert!(
+            stored
+                .iter()
+                .all(|s| s.as_ref().is_ok_and(|s| s.accepted == 1)),
+            "{stored:?}"
+        );
         // Forty changes, forty distinct numbers in a row.
         let seqs: Vec<i64> = db
-            .changed_since(home.id, 0, 100)
+            .changed_since(home.id, 0, 100, usize::MAX)
             .await
             .unwrap()
             .into_iter()
@@ -830,7 +987,7 @@ mod tests {
             .await
             .unwrap();
         db.store_newer(home.id, &[record(3, 10)]).await.unwrap();
-        let last = db.changed_since(home.id, 1, 10).await.unwrap();
+        let last = db.changed_since(home.id, 1, 10, usize::MAX).await.unwrap();
         assert_eq!(last[0].seq, 3);
     }
 }

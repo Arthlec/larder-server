@@ -97,15 +97,21 @@ pub struct MemRecords {
 
 #[async_trait]
 impl RecordRepository for MemRecords {
-    async fn store_newer(&self, household_id: Uuid, records: &[SyncRecord]) -> ServerResult<usize> {
+    async fn store_newer(
+        &self,
+        household_id: Uuid,
+        records: &[SyncRecord],
+    ) -> ServerResult<Stored> {
         let mut rows = self.rows.lock().unwrap();
         let mut accepted = 0;
+        let mut kept = Vec::new();
         for record in records {
             let existing = rows.iter().position(|(h, s)| {
                 *h == household_id && s.record.kind == record.kind && s.record.id == record.id
             });
             let stored = existing.map(|i| rows[i].1.record.updated_at);
             if !incoming_wins(stored, record.updated_at) {
+                kept.extend(existing.map(|i| rows[i].1.record.clone()));
                 continue;
             }
             // Change numbers only ever grow, so compute the next one before
@@ -123,7 +129,15 @@ impl RecordRepository for MemRecords {
             ));
             accepted += 1;
         }
-        Ok(accepted)
+        Ok(Stored { accepted, kept })
+    }
+
+    async fn log_state(&self) -> ServerResult<LogState> {
+        let rows = self.rows.lock().unwrap();
+        Ok(LogState {
+            generation: "fake".into(),
+            latest: rows.iter().map(|(_, s)| s.seq).max().unwrap_or(0),
+        })
     }
 
     async fn changed_since(
@@ -131,6 +145,7 @@ impl RecordRepository for MemRecords {
         household_id: Uuid,
         cursor: i64,
         limit: usize,
+        max_bytes: usize,
     ) -> ServerResult<Vec<Sequenced>> {
         let mut found: Vec<Sequenced> = self
             .rows
@@ -142,6 +157,16 @@ impl RecordRepository for MemRecords {
             .collect();
         found.sort_by_key(|s| s.seq);
         found.truncate(limit);
+        let mut bytes = 0;
+        let within = found
+            .iter()
+            .take_while(|s| {
+                let fits = bytes < max_bytes;
+                bytes += s.record.payload.len();
+                fits
+            })
+            .count();
+        found.truncate(within);
         Ok(found)
     }
 }
@@ -322,7 +347,7 @@ impl Fakes {
     }
 
     pub fn sync(&self) -> SyncService {
-        SyncService::new(self.records.clone())
+        SyncService::new(self.records.clone(), self.clock.clone())
     }
 
     /// Registers a user and returns it.

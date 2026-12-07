@@ -13,4 +13,4 @@ pub(crate) mod testing;
 pub use auth::{AuthPorts, AuthService};
 pub use error::{ServerError, ServerResult};
 pub use households::HouseholdService;
-pub use sync::{PullPage, SyncService};
+pub use sync::{PullPage, Pushed, SyncService};

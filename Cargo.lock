@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "larder-api-types"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "larder-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -902,12 +902,13 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
+ "tower-http",
  "uuid",
 ]
 
 [[package]]
 name = "larder-server-application"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "larder-server-domain",
@@ -918,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "larder-server-domain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror",
  "uuid",
@@ -926,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "larder-server-infrastructure"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2004,9 +2005,26 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "tower-http"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
+dependencies = [
+ "bitflags",
+ "bytes",
+ "http",
+ "http-body",
+ "pin-project-lite",
+ "tokio",
+ "tower-layer",
+ "tower-service",
 ]
 
 [[package]]

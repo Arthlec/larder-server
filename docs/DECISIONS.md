@@ -38,7 +38,11 @@ Record writes take SQLite's write lock as they begin (`BEGIN IMMEDIATE`), so the
 
 The rule lives in the domain (`incoming_wins`) and is repeated in the SQL `ON CONFLICT ... WHERE` clause so the check and the write are one atomic statement. A test asserts that the two agree.
 
-**Cost.** `updated_at` comes from device clocks; a device with a wrong clock can win or lose conflicts it should not.
+**Telling the loser.** A push is answered with the household's version of every record that was not kept as sent. Without that, a device whose edit lost (its clock is behind, or someone else was quicker) kept showing its own version: the winning one had a change number below the device's cursor, so no pull would ever bring it. The first version only returned a count.
+
+**Cost.** `updated_at` comes from device clocks; a device with a wrong clock can win or lose conflicts it should not. The damage is bounded on one side: a record dated more than a day ahead of the server's clock is stored dated a day ahead (and the device told so), since a date years ahead would have won every conflict on that record until then.
+
+**A restored database.** A device's cursor is a position in the changes of one database. Each database carries a random name (`generation`), given with every pull along with its latest change number; `backup` gives the copy a name of its own and `new-generation` renames a database in place. A device that sees another name, or a latest number below its cursor, starts over: it pulls from 0 and sends everything it has. Before, a phone that had synced after the backup was taken silently skipped whatever the restored server numbered below its cursor, and never sent again what the server had lost.
 
 ## 6. Argon2id for passwords
 

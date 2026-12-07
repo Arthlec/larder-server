@@ -38,7 +38,7 @@ impl AppState {
         Self {
             auth,
             households: HouseholdService::new(db.clone(), db.clone(), ids),
-            sync: SyncService::new(db),
+            sync: SyncService::new(db, Arc::new(SystemClock)),
         }
     }
 }

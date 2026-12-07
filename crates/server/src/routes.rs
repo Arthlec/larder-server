@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Query, State};
@@ -12,6 +13,9 @@ use larder_api_types as api;
 use larder_server_application::ServerError;
 use larder_server_domain::{Household, RecordKind, SyncRecord, User};
 
+use tower::limit::ConcurrencyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
+
 use crate::AppState;
 
 /// Enough for a full batch of ordinary records; see MAX_BATCH in the domain.
@@ -20,6 +24,12 @@ const MAX_PUSH_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// be called by anyone, and each call waits for a password hash: with the
 /// push limit, a hundred waiting requests would hold gigabytes.
 const MAX_BODY_BYTES: usize = 8 * 1024;
+/// Pushes handled at once; further ones wait their turn. Each may hold a
+/// body of the size above while it is read and stored.
+const MAX_PUSHES_AT_ONCE: usize = 4;
+/// A request not answered by then is given up with a 408: one that
+/// trickles its body in, or waits behind too many others.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn router(state: AppState) -> Router {
     let small = Router::new()
@@ -35,8 +45,15 @@ pub fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     let push = Router::new()
         .route("/sync/push", post(push))
-        .layer(DefaultBodyLimit::max(MAX_PUSH_BODY_BYTES));
-    small.merge(push).with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_PUSH_BODY_BYTES))
+        .layer(ConcurrencyLimitLayer::new(MAX_PUSHES_AT_ONCE));
+    small
+        .merge(push)
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
+        ))
+        .with_state(state)
 }
 
 /// Any failure, rendered as an `ErrorResponse` with a fitting status.
@@ -253,6 +270,16 @@ async fn join_household(
     Ok(Json(household_dto(household)))
 }
 
+fn record_to_dto(record: SyncRecord) -> api::SyncRecordDto {
+    api::SyncRecordDto {
+        kind: kind_to_dto(record.kind),
+        id: record.id,
+        updated_at: record.updated_at,
+        deleted: record.deleted,
+        payload: record.payload,
+    }
+}
+
 async fn push(
     State(state): State<AppState>,
     Auth(user): Auth,
@@ -270,8 +297,11 @@ async fn push(
             payload: r.payload,
         })
         .collect();
-    let accepted = state.sync.push(&user, &records).await?;
-    Ok(Json(api::PushResponse { accepted }))
+    let pushed = state.sync.push(&user, &records).await?;
+    Ok(Json(api::PushResponse {
+        accepted: pushed.accepted,
+        superseded: pushed.superseded.into_iter().map(record_to_dto).collect(),
+    }))
 }
 
 async fn pull(
@@ -283,16 +313,8 @@ async fn pull(
     let page = state.sync.pull(&user, query.cursor).await?;
     Ok(Json(api::PullResponse {
         cursor: page.cursor,
-        records: page
-            .records
-            .into_iter()
-            .map(|r| api::SyncRecordDto {
-                kind: kind_to_dto(r.kind),
-                id: r.id,
-                updated_at: r.updated_at,
-                deleted: r.deleted,
-                payload: r.payload,
-            })
-            .collect(),
+        generation: page.log.generation,
+        latest: page.log.latest,
+        records: page.records.into_iter().map(record_to_dto).collect(),
     }))
 }

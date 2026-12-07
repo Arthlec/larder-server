@@ -30,8 +30,16 @@ pub const MAX_PASSWORD_LEN: usize = 1024;
 pub const MAX_HOUSEHOLD_NAME_LEN: usize = 60;
 pub const MAX_BATCH: usize = 1000;
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
-/// Records returned by one pull.
+/// Records returned by one pull, at most.
 pub const PULL_PAGE: usize = 500;
+/// Payload bytes returned by one pull, at most (but always one record):
+/// 500 records of the largest size would otherwise be 128 MiB in one
+/// answer.
+pub const PULL_PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// How far ahead of the server's clock a record may be dated. A device
+/// clock an hour or a day off is the documented cost of last-write-wins; a
+/// record dated years ahead would win every conflict until then.
+pub const MAX_FUTURE_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
@@ -162,6 +170,14 @@ impl SyncRecord {
             return Err(DomainError::MissingPayload);
         }
         Ok(())
+    }
+}
+
+impl SyncRecord {
+    /// The record dated no later than [`MAX_FUTURE_MS`] after `now_ms`.
+    pub fn not_after(mut self, now_ms: i64) -> Self {
+        self.updated_at = self.updated_at.min(now_ms.saturating_add(MAX_FUTURE_MS));
+        self
     }
 }
 

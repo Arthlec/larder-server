@@ -48,19 +48,42 @@ pub struct Sequenced {
     pub record: SyncRecord,
 }
 
+/// What became of a batch of pushed records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stored {
+    /// How many were stored.
+    pub accepted: usize,
+    /// For each one that was not: the version the household has.
+    pub kept: Vec<SyncRecord>,
+}
+
+/// Where the change log stands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogState {
+    /// Names this database; another one after a restore.
+    pub generation: String,
+    /// The highest change number given out.
+    pub latest: i64,
+}
+
 #[async_trait]
 pub trait RecordRepository: Send + Sync {
     /// Stores each record that wins over the stored version
     /// (`larder_server_domain::incoming_wins`), giving it a new, higher
-    /// change number. All or nothing. Returns how many were stored.
-    async fn store_newer(&self, household_id: Uuid, records: &[SyncRecord]) -> ServerResult<usize>;
-    /// Records with a change number above `cursor`, lowest first.
+    /// change number. All or nothing.
+    async fn store_newer(&self, household_id: Uuid, records: &[SyncRecord])
+    -> ServerResult<Stored>;
+    /// Records with a change number above `cursor`, lowest first: at most
+    /// `limit` of them and `max_bytes` of payload, but always one if there
+    /// is one.
     async fn changed_since(
         &self,
         household_id: Uuid,
         cursor: i64,
         limit: usize,
+        max_bytes: usize,
     ) -> ServerResult<Vec<Sequenced>>;
+    async fn log_state(&self) -> ServerResult<LogState>;
 }
 
 #[async_trait]

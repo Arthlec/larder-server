@@ -66,6 +66,7 @@ The TLS certificate and key are generated on first start and stored in the datab
 larder-server fingerprint                # print the certificate fingerprint again
 larder-server revoke-sessions <username> # sign an account out of every device (lost phone)
 larder-server backup <file>              # write a copy of the database, server running or not
+larder-server new-generation             # after restoring a copied database file: phones sync from scratch
 larder-server reset-certificate          # new certificate on the next start
 ```
 
@@ -81,6 +82,7 @@ They read the same `LARDER_DATABASE`. In a container: `podman exec larder larder
 - **Remote access**: the server has not been reviewed for exposure to the internet. To reach it from outside, prefer a VPN (WireGuard, Tailscale) over opening a port.
 - **The database file** contains the TLS private key and everyone's data: keep it and its backups private. The server creates it readable by its owner only, and warns at start-up if an existing one is readable by others.
 - **Backups**: `larder-server backup <file>` writes a complete copy, also while the server runs. In a container: `podman exec larder larder-server backup /data/backup.db`, then `podman cp larder:/data/backup.db .`. Copying `larder-server.db` itself is only complete once the server has stopped cleanly; while it runs, recent changes are in the `larder-server.db-wal` file beside it.
+- **Restoring**: stop the server, put the backup in place of `larder-server.db` (remove any `-wal` and `-shm` file beside it), start again. Phones notice that the database is an earlier one and send everything they have again, so changes made since the backup come back from them. A file written by `backup` is recognised by itself; after putting back a file copied by other means, run `larder-server new-generation` once before starting.
 
 ## Tests
 
@@ -90,7 +92,7 @@ cargo test --workspace
 
 ## API
 
-Defined by the `larder-api-types` crate, which the app also depends on. The app pins it to a git tag of this repository (currently `v0.2.0`), so a change to `crates/api-types` reaches the app only after a new tag is pushed and the app's `Cargo.toml` is updated to it.
+Defined by the `larder-api-types` crate, which the app also depends on. The app pins it to a git tag of this repository (currently `v0.3.0`), so a change to `crates/api-types` reaches the app only after a new tag is pushed and the app's `Cargo.toml` is updated to it.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -102,8 +104,10 @@ Defined by the `larder-api-types` crate, which the app also depends on. The app 
 | GET | `/me` | yes | Username and household |
 | POST | `/households` | yes | Create a household |
 | POST | `/households/join` | yes | Join with an invite code |
-| POST | `/sync/push` | yes | Send changed records |
-| GET | `/sync/pull?cursor=N` | yes | Fetch records changed after cursor `N` |
+| POST | `/sync/push` | yes | Send changed records; answers with the household's version of each one it did not keep as sent |
+| GET | `/sync/pull?cursor=N` | yes | Fetch records changed after cursor `N`, with the database's name and its latest change number |
+
+A push holds at most 1000 records and 16 MiB, a pull answers with at most 500 records or 8 MiB of them, and a request not answered within 60 seconds gets a 408. A record dated more than a day ahead of the server's clock is stored dated a day ahead.
 
 Authenticated routes need `Authorization: Bearer <token>`. Errors are `{"error": "..."}` with a 4xx or 5xx status; too many failed attempts get 429 with a `Retry-After` header.
 

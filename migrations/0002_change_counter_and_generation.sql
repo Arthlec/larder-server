@@ -4,3 +4,9 @@
 -- device whose cursor is past it would never see the new change.
 INSERT INTO meta(key, value)
 SELECT 'seq', CAST(COALESCE(MAX(seq), 0) AS TEXT) FROM records;
+
+-- Names this database for the devices that sync with it. A device keeps a
+-- cursor into the changes of one database; when the name changes (a backup
+-- was restored), the cursor means nothing any more and the device starts
+-- over.
+INSERT INTO meta(key, value) VALUES ('generation', lower(hex(randomblob(16))));

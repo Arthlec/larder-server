@@ -13,6 +13,8 @@ const USAGE: &str = "usage:
   larder-server revoke-sessions <username> sign that account out of every device
   larder-server backup <file>              write a copy of the database to <file>
                                            (the server may be running)
+  larder-server new-generation             after putting back a copy of the database
+                                           file: make every phone sync from scratch
   larder-server reset-certificate          make a new certificate on next start
                                            (every phone must then sign in again)";
 
@@ -68,6 +70,12 @@ async fn run() -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?;
             println!("{username} signed out of {count} device(s)");
+            Ok(())
+        }
+        ["new-generation"] => {
+            let db = existing(&config).await?;
+            db.new_generation().await.map_err(|e| format!("{e:?}"))?;
+            println!("every phone will sync from scratch the next time it connects");
             Ok(())
         }
         ["reset-certificate"] => {
