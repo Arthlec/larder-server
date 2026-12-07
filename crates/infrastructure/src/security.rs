@@ -156,6 +156,14 @@ impl IdGenerator for RandomIds {
     fn random(&self) -> Uuid {
         Uuid::new_v4()
     }
+
+    fn random_byte(&self) -> u8 {
+        let mut byte = [0u8; 1];
+        // The operating system's source failing is not something a server
+        // can go on from: every token and salt depends on it.
+        getrandom::getrandom(&mut byte).expect("the system's random source is available");
+        byte[0]
+    }
 }
 
 #[cfg(test)]

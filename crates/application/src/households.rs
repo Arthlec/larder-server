@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use larder_server_domain::{Household, User, normalise_invite_code};
+use larder_server_domain::{Household, User, invite_code, normalise_invite_code};
 
 use crate::error::{ServerError, ServerResult};
 use crate::ports::{HouseholdRepository, IdGenerator, UserRepository};
@@ -40,9 +40,17 @@ impl HouseholdService {
                 "you already belong to a household".into(),
             ));
         }
-        let household = Household::new(name, self.ids.random(), self.ids.random())?;
+        let code = invite_code(|| self.ids.random_byte());
+        let household = Household::new(name, self.ids.random(), code)?;
         self.households.insert(&household).await?;
-        self.users.set_household(user.id, household.id).await?;
+        // `user` is what the request saw when it started. Another request
+        // of the same account may have created or joined a household since.
+        if !self.users.join_household(user.id, household.id).await? {
+            self.households.remove(household.id).await?;
+            return Err(ServerError::Conflict(
+                "you already belong to a household".into(),
+            ));
+        }
         Ok(household)
     }
 
@@ -60,10 +68,14 @@ impl HouseholdService {
             Some(_) => Err(ServerError::Conflict(
                 "you already belong to another household".into(),
             )),
-            None => {
-                self.users.set_household(user.id, household.id).await?;
-                Ok(household)
-            }
+            None if self.users.join_household(user.id, household.id).await? => Ok(household),
+            // Joined or created one in another request meanwhile.
+            None => match self.users.find_by_id(user.id).await? {
+                Some(now) if now.household_id == Some(household.id) => Ok(household),
+                _ => Err(ServerError::Conflict(
+                    "you already belong to another household".into(),
+                )),
+            },
         }
     }
 }
@@ -114,6 +126,39 @@ mod tests {
             service.create(&ana, "Other").await,
             Err(ServerError::Conflict(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn two_creations_at_once_leave_one_household_and_no_orphan() {
+        let fakes = Fakes::default();
+        let service = fakes.households();
+        // Both requests were authenticated before either wrote.
+        let ana = fakes.user("ana").await;
+        let first = service.create(&ana, "Home").await.unwrap();
+        assert!(matches!(
+            service.create(&ana, "Other").await,
+            Err(ServerError::Conflict(_))
+        ));
+        assert_eq!(fakes.reload(&ana).await.household_id, Some(first.id));
+        assert_eq!(fakes.households.all(), [first]);
+    }
+
+    #[tokio::test]
+    async fn a_join_racing_a_creation_does_not_move_the_user() {
+        let fakes = Fakes::default();
+        let service = fakes.households();
+        let ana = fakes.user("ana").await;
+        let bob = fakes.user("bob").await;
+        let theirs = service.create(&ana, "Theirs").await.unwrap();
+        let mine = service.create(&bob, "Mine").await.unwrap();
+        // `bob` still says "no household", as a request started earlier would.
+        assert!(matches!(
+            service.join(&bob, &theirs.invite_code).await,
+            Err(ServerError::Conflict(_))
+        ));
+        assert_eq!(fakes.reload(&bob).await.household_id, Some(mine.id));
+        // Joining one's own household again stays a no-op.
+        assert_eq!(service.join(&bob, &mine.invite_code).await.unwrap(), mine);
     }
 
     #[tokio::test]

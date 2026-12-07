@@ -70,7 +70,7 @@ Account creation counts in hours that start at the first attempt. Passwords are 
 
 ## 9. Invite codes instead of member management
 
-Ten characters from an alphabet without look-alikes (no `0`/`O`, `1`/`I`/`L`), about 49 bits. Simple to read aloud across a kitchen. A user belongs to one household; switching is refused rather than silently moving their data.
+Ten characters from an alphabet without look-alikes (no `0`/`O`, `1`/`I`/`L`), about 49 bits. Simple to read aloud across a kitchen. A user belongs to one household; switching is refused rather than silently moving their data. The refusal is part of the write itself (the membership is set only where there is none), so two requests from one account at the same moment cannot both pass a check made beforehand. The code's characters are drawn from the operating system's random source, each equally likely.
 
 ## 10. HTTPS with a self-signed, pinned certificate
 

@@ -11,7 +11,10 @@ pub trait UserRepository: Send + Sync {
     async fn find_by_id(&self, id: Uuid) -> ServerResult<Option<User>>;
     /// Returns `false` (and stores nothing) if the username is taken.
     async fn insert(&self, user: &User) -> ServerResult<bool>;
-    async fn set_household(&self, user_id: Uuid, household_id: Uuid) -> ServerResult<()>;
+    /// Puts the user in the household, unless they already belong to one:
+    /// returns `false` then, and changes nothing. One step, so that two
+    /// requests at once cannot both find the user free.
+    async fn join_household(&self, user_id: Uuid, household_id: Uuid) -> ServerResult<bool>;
 }
 
 /// Signed-in sessions, keyed by the hash of their token: the plain token
@@ -32,6 +35,8 @@ pub trait SessionRepository: Send + Sync {
 #[async_trait]
 pub trait HouseholdRepository: Send + Sync {
     async fn insert(&self, household: &Household) -> ServerResult<()>;
+    /// Removes a household nobody belongs to.
+    async fn remove(&self, id: Uuid) -> ServerResult<()>;
     async fn find_by_id(&self, id: Uuid) -> ServerResult<Option<Household>>;
     async fn find_by_invite_code(&self, code: &str) -> ServerResult<Option<Household>>;
 }
@@ -75,7 +80,9 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> i64;
 }
 
-/// Source of random ids (v4). A port so tests are deterministic.
+/// Source of random ids (v4) and bytes. A port so tests are deterministic.
 pub trait IdGenerator: Send + Sync {
     fn random(&self) -> Uuid;
+    /// One byte from a cryptographically secure source.
+    fn random_byte(&self) -> u8;
 }

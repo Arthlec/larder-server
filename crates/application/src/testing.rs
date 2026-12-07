@@ -42,27 +42,38 @@ impl UserRepository for MemUsers {
         users.push(user.clone());
         Ok(true)
     }
-    async fn set_household(&self, user_id: Uuid, household_id: Uuid) -> ServerResult<()> {
-        for user in self
-            .0
-            .lock()
-            .unwrap()
+    async fn join_household(&self, user_id: Uuid, household_id: Uuid) -> ServerResult<bool> {
+        let mut users = self.0.lock().unwrap();
+        match users
             .iter_mut()
-            .filter(|u| u.id == user_id)
+            .find(|u| u.id == user_id && u.household_id.is_none())
         {
-            user.household_id = Some(household_id);
+            Some(user) => {
+                user.household_id = Some(household_id);
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        Ok(())
     }
 }
 
 #[derive(Default)]
 pub struct MemHouseholds(Mutex<Vec<Household>>);
 
+impl MemHouseholds {
+    pub fn all(&self) -> Vec<Household> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 #[async_trait]
 impl HouseholdRepository for MemHouseholds {
     async fn insert(&self, household: &Household) -> ServerResult<()> {
         self.0.lock().unwrap().push(household.clone());
+        Ok(())
+    }
+    async fn remove(&self, id: Uuid) -> ServerResult<()> {
+        self.0.lock().unwrap().retain(|h| h.id != id);
         Ok(())
     }
     async fn find_by_id(&self, id: Uuid) -> ServerResult<Option<Household>> {
@@ -258,9 +269,9 @@ impl Clock for FakeClock {
     }
 }
 
-/// Distinct, predictable ids.
+/// Distinct, predictable ids and bytes.
 #[derive(Default)]
-pub struct CountingIds(AtomicU64);
+pub struct CountingIds(AtomicU64, AtomicU64);
 
 impl IdGenerator for CountingIds {
     fn random(&self) -> Uuid {
@@ -268,6 +279,10 @@ impl IdGenerator for CountingIds {
         // Spread the counter over the leading bytes, which is where the
         // invite code is derived from.
         Uuid::from_u128(u128::from(n).wrapping_mul(0x0123_4567_89AB_CDEF_1357_9BDF_0246_8ACE))
+    }
+    fn random_byte(&self) -> u8 {
+        // 0, 7, 14, ...: every byte value in turn, so codes differ.
+        (self.1.fetch_add(7, Ordering::SeqCst) % 256) as u8
     }
 }
 

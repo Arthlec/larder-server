@@ -179,13 +179,14 @@ impl UserRepository for Db {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn set_household(&self, user_id: Uuid, household_id: Uuid) -> ServerResult<()> {
-        sqlx::query("UPDATE users SET household_id = ?2 WHERE id = ?1")
+    async fn join_household(&self, user_id: Uuid, household_id: Uuid) -> ServerResult<bool> {
+        // The condition makes "has none?" and the write one atomic step.
+        sqlx::query("UPDATE users SET household_id = ?2 WHERE id = ?1 AND household_id IS NULL")
             .bind(user_id.to_string())
             .bind(household_id.to_string())
             .execute(&self.pool)
             .await
-            .map(|_| ())
+            .map(|result| result.rows_affected() == 1)
             .map_err(internal)
     }
 }
@@ -197,6 +198,15 @@ impl HouseholdRepository for Db {
             .bind(household.id.to_string())
             .bind(&household.name)
             .bind(&household.invite_code)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(internal)
+    }
+
+    async fn remove(&self, id: Uuid) -> ServerResult<()> {
+        sqlx::query("DELETE FROM households WHERE id = ?1")
+            .bind(id.to_string())
             .execute(&self.pool)
             .await
             .map(|_| ())
@@ -446,12 +456,17 @@ mod tests {
         assert_eq!(db.find_by_invite_code("NOPE").await.unwrap(), None);
         let ana = a_user("ana");
         UserRepository::insert(&db, &ana).await.unwrap();
-        db.set_household(ana.id, home.id).await.unwrap();
+        assert!(db.join_household(ana.id, home.id).await.unwrap());
+        // Already a member of one: refused, and nothing moves.
+        let other = a_household(&db, "OTHER").await;
+        assert!(!db.join_household(ana.id, other.id).await.unwrap());
         let reloaded = UserRepository::find_by_id(&db, ana.id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(reloaded.household_id, Some(home.id));
+        db.remove(other.id).await.unwrap();
+        assert_eq!(db.find_by_invite_code("OTHER").await.unwrap(), None);
     }
 
     #[tokio::test]
