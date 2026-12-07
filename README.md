@@ -65,6 +65,7 @@ The TLS certificate and key are generated on first start and stored in the datab
 ```sh
 larder-server fingerprint                # print the certificate fingerprint again
 larder-server revoke-sessions <username> # sign an account out of every device (lost phone)
+larder-server backup <file>              # write a copy of the database, server running or not
 larder-server reset-certificate          # new certificate on the next start
 ```
 
@@ -78,7 +79,8 @@ They read the same `LARDER_DATABASE`. In a container: `podman exec larder larder
 - **Sessions** end after 30 days unused, a year after signing in, on sign-out, or with `revoke-sessions`. The database holds only a hash of each session token.
 - **Registration**: anyone who can reach the server can create an account while it is open. An account alone sees nothing: data belongs to a household, and joining one needs its invite code. Set `LARDER_ALLOW_REGISTRATION=false` once everyone has an account.
 - **Remote access**: the server has not been reviewed for exposure to the internet. To reach it from outside, prefer a VPN (WireGuard, Tailscale) over opening a port.
-- **The database file** contains the TLS private key and everyone's data: keep it and its backups private. Back up by copying it while the server is stopped. In a container: `podman stop larder`, then `podman cp larder:/data/larder-server.db .`.
+- **The database file** contains the TLS private key and everyone's data: keep it and its backups private. The server creates it readable by its owner only, and warns at start-up if an existing one is readable by others.
+- **Backups**: `larder-server backup <file>` writes a complete copy, also while the server runs. In a container: `podman exec larder larder-server backup /data/backup.db`, then `podman cp larder:/data/backup.db .`. Copying `larder-server.db` itself is only complete once the server has stopped cleanly; while it runs, recent changes are in the `larder-server.db-wal` file beside it.
 
 ## Tests
 
@@ -143,6 +145,7 @@ Next:
 Ideas for later:
 
 - [ ] Push changes to connected devices in real time (WebSocket or server-sent events) instead of waiting for the next sync
+- [x] A backup command (`larder-server backup <file>`)
 - [ ] Scheduled backups and a restore command
 - [ ] Purge old tombstones
 - [ ] PostgreSQL as an alternative database, for hosting many households

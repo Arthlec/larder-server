@@ -1,14 +1,18 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use larder_server::config::Config;
 use larder_server::{AppState, router, tls};
+use larder_server_application::ServerError;
 use larder_server_infrastructure::{Argon2Hasher, Db, display_fingerprint};
 
 const USAGE: &str = "usage:
   larder-server                            run the server
   larder-server fingerprint                print the certificate fingerprint
   larder-server revoke-sessions <username> sign that account out of every device
+  larder-server backup <file>              write a copy of the database to <file>
+                                           (the server may be running)
   larder-server reset-certificate          make a new certificate on next start
                                            (every phone must then sign in again)";
 
@@ -22,18 +26,41 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let config = Config::from_env()?;
-    let db = Db::open(&config.database)
-        .await
-        .map_err(|e| format!("cannot open database {}: {e:?}", config.database))?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let ["help" | "--help" | "-h"] = args.as_slice() {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let config = Config::from_env()?;
+    // Only running the server makes a database. The other commands are
+    // about one that exists: making an empty one for them would answer
+    // with the fingerprint of a certificate no server uses.
     match args.as_slice() {
-        [] => serve(config, db).await,
+        [] => serve(config).await,
         ["fingerprint"] => {
-            println!("{}", fingerprint(&db).await?);
+            let db = existing(&config).await?;
+            let identity = db
+                .stored_tls_identity()
+                .await
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or(
+                    "this database has no certificate yet: one is made when the server starts",
+                )?;
+            let hex = identity.fingerprint().map_err(|e| format!("{e:?}"))?;
+            println!("{}", display_fingerprint(&hex));
+            Ok(())
+        }
+        ["backup", file] => {
+            let db = existing(&config).await?;
+            db.backup_to(file).await.map_err(|e| match e {
+                ServerError::Conflict(reason) => reason,
+                other => format!("cannot write {file}: {other:?}"),
+            })?;
+            println!("backup written to {file}");
             Ok(())
         }
         ["revoke-sessions", username] => {
+            let db = existing(&config).await?;
             let state = AppState::new(db, Arc::new(Argon2Hasher::new()), false);
             let count = state
                 .auth
@@ -44,34 +71,64 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
         ["reset-certificate"] => {
+            let db = existing(&config).await?;
             db.reset_tls_identity()
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             println!("a new certificate will be made on the next start");
             Ok(())
         }
-        ["help" | "--help" | "-h"] => {
-            println!("{USAGE}");
-            Ok(())
-        }
         _ => Err(format!("unknown command\n{USAGE}")),
     }
 }
 
-async fn fingerprint(db: &Db) -> Result<String, String> {
-    let identity = db.tls_identity().await.map_err(|e| format!("{e:?}"))?;
-    let hex = identity.fingerprint().map_err(|e| format!("{e:?}"))?;
-    Ok(display_fingerprint(&hex))
+/// The database of the running server, for a command about it.
+async fn existing(config: &Config) -> Result<Db, String> {
+    if !Path::new(&config.database).exists() {
+        return Err(format!(
+            "there is no database at {}. Run this where the server runs, \
+             or name its database with LARDER_DATABASE",
+            config.database
+        ));
+    }
+    Db::open(&config.database, false)
+        .await
+        .map_err(|e| format!("cannot open database {}: {e:?}", config.database))
 }
 
-async fn serve(config: Config, db: Db) -> Result<(), String> {
+/// The file holds the TLS private key and the password hashes.
+#[cfg(unix)]
+fn warn_if_readable_by_others(database: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(metadata) = std::fs::metadata(database)
+        && metadata.permissions().mode() & 0o077 != 0
+    {
+        eprintln!(
+            "warning: {database} can be read by other users of this machine; \
+             run: chmod 600 {database}*"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_readable_by_others(_database: &str) {}
+
+async fn serve(config: Config) -> Result<(), String> {
+    let db = Db::open(&config.database, true)
+        .await
+        .map_err(|e| format!("cannot open database {}: {e:?}", config.database))?;
+    warn_if_readable_by_others(&config.database);
     let identity = db
         .tls_identity()
         .await
         .map_err(|e| format!("cannot load the TLS certificate: {e:?}"))?;
-    let fingerprint = fingerprint(&db).await?;
-    let state = AppState::new(db, Arc::new(Argon2Hasher::new()), config.allow_registration);
-    purge_sessions_hourly(state.clone());
+    let fingerprint = display_fingerprint(&identity.fingerprint().map_err(|e| format!("{e:?}"))?);
+    let state = AppState::new(
+        db.clone(),
+        Arc::new(Argon2Hasher::new()),
+        config.allow_registration,
+    );
+    let purge = purge_sessions_hourly(state.clone());
     let listener = std::net::TcpListener::bind(&config.bind)
         .map_err(|e| format!("cannot listen on {}: {e}", config.bind))?;
     println!(
@@ -87,12 +144,18 @@ async fn serve(config: Config, db: Db) -> Result<(), String> {
     );
     println!("certificate fingerprint (SHA-256): {fingerprint}");
     tls::serve(listener, &identity, router(state), shutdown_signal()).await?;
+    // Everything into the database file before leaving: a backup made by
+    // copying that file must be complete.
+    purge.abort();
+    db.close()
+        .await
+        .map_err(|e| format!("cannot close the database cleanly: {e:?}"))?;
     println!("larder-server stopped");
     Ok(())
 }
 
 /// Expired sessions are refused anyway; this only keeps the table small.
-fn purge_sessions_hourly(state: AppState) {
+fn purge_sessions_hourly(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60 * 60));
         loop {
@@ -101,7 +164,7 @@ fn purge_sessions_hourly(state: AppState) {
                 eprintln!("cannot purge expired sessions: {e:?}");
             }
         }
-    });
+    })
 }
 
 /// Ctrl-C, or SIGTERM as sent by `podman stop`, `docker stop` and systemd.

@@ -16,6 +16,8 @@ Requests and responses are plain structs in a crate that both the server and the
 
 **Why SQLite.** A household is a handful of users. SQLite handles that load easily, needs no database service to install, upgrade or secure, and a backup is one file. WAL mode lets reads continue during a write.
 
+**Backups.** In WAL mode recent changes sit in a second file until they are folded into the database. The server folds everything in when it stops, and `larder-server backup <file>` makes a complete copy at any time (`VACUUM INTO`). Only the command that runs the server creates a database; the others refuse to work on one that does not exist, so that `fingerprint` run in the wrong directory cannot print the fingerprint of a certificate no server uses.
+
 **Why `sqlx`.** It is async, so database calls do not block the server's threads, and it embeds the migrations in the binary.
 
 **Note.** Queries are written with `sqlx::query` and checked by tests against a real in-memory SQLite, not with the compile-time-checked `query!` macros. Those need a database available at build time, which would complicate building from a fresh clone.
@@ -32,7 +34,7 @@ A synced record is `(household, kind, id, updated_at, deleted, payload)`, where 
 
 Each stored record gets a change number (`seq`) that only grows. Devices ask for "everything after change N", which makes pulls cheap and repeatable. A pushed record replaces the stored one only if its `updated_at` is strictly newer; a tie keeps the stored one, so resending a change is harmless.
 
-Writes are serialised by a lock so change numbers are assigned in commit order. SQLite allows a single writer at a time anyway.
+Record writes take SQLite's write lock as they begin (`BEGIN IMMEDIATE`), so they run one at a time and change numbers are assigned in commit order. A transaction that began by reading the last number and only then wrote, the first version, was refused by SQLite whenever another connection had written in between (a session being created, say), and the push failed. The last number given out is stored on its own, not taken from the highest stored record, so removing records can never make a number come back.
 
 The rule lives in the domain (`incoming_wins`) and is repeated in the SQL `ON CONFLICT ... WHERE` clause so the check and the write are one atomic statement. A test asserts that the two agree.
 

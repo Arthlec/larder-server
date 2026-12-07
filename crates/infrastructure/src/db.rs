@@ -1,5 +1,5 @@
+use std::path::Path;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use larder_server_application::error::{ServerError, ServerResult};
@@ -24,17 +24,39 @@ fn internal(e: impl std::fmt::Display) -> ServerError {
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
-    /// Serialises record writes so change numbers are handed out in commit
-    /// order. SQLite allows one writer at a time anyway.
-    write: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Creates an empty file only its owner can read, unless there is one.
+/// SQLite gives its side files (`-wal`, `-shm`) the same permissions.
+fn create_private(path: &str) -> ServerResult<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(internal(e)),
+    }
 }
 
 impl Db {
-    /// Opens (creating if needed) the database file and applies migrations.
-    pub async fn open(path: &str) -> ServerResult<Self> {
-        let options = SqliteConnectOptions::from_str(&format!("sqlite://{path}"))
-            .map_err(internal)?
-            .create_if_missing(true)
+    /// Opens the database file and applies migrations. With `create`, a
+    /// missing file is made, readable by its owner only: it will hold the
+    /// TLS private key, the password hashes and everyone's data. Without,
+    /// a missing file is an error.
+    pub async fn open(path: &str, create: bool) -> ServerResult<Self> {
+        if create {
+            create_private(path)?;
+        }
+        // The file name as it is, not spliced into a URL: a path may hold
+        // `?`, `#` or `%`.
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
@@ -64,20 +86,45 @@ impl Db {
             .run(&pool)
             .await
             .map_err(internal)?;
-        Ok(Self {
-            pool,
-            write: Arc::default(),
-        })
+        Ok(Self { pool })
     }
 
-    /// The server's TLS certificate and key, created on first use and kept
-    /// in the database: a backup of the file keeps the identity that phones
-    /// have pinned.
-    pub async fn tls_identity(&self) -> ServerResult<TlsIdentity> {
-        let mut tx = self.pool.begin().await.map_err(internal)?;
+    /// Writes everything into the database file itself and closes it.
+    ///
+    /// In WAL mode recent changes sit in a `-wal` file beside the database
+    /// until they are folded in. A server that just exits can leave them
+    /// there, and a copy of the database file alone then lacks them.
+    pub async fn close(&self) -> ServerResult<()> {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.pool)
+            .await
+            .map_err(internal)?;
+        self.pool.close().await;
+        Ok(())
+    }
+
+    /// Writes a complete copy of the database to `file`, which must not
+    /// exist. Safe while the server runs.
+    pub async fn backup_to(&self, file: &str) -> ServerResult<()> {
+        if Path::new(file).exists() {
+            return Err(ServerError::Conflict(format!("{file} already exists")));
+        }
+        // VACUUM INTO accepts an empty file: made first, so that the copy
+        // is never readable by others.
+        create_private(file)?;
+        sqlx::query("VACUUM INTO ?1")
+            .bind(file)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(internal)
+    }
+
+    /// The TLS certificate and key, if the server has made them yet.
+    pub async fn stored_tls_identity(&self) -> ServerResult<Option<TlsIdentity>> {
         let stored: Vec<(String, String)> =
             sqlx::query_as("SELECT key, value FROM meta WHERE key IN ('tls_cert', 'tls_key')")
-                .fetch_all(&mut *tx)
+                .fetch_all(&self.pool)
                 .await
                 .map_err(internal)?;
         let find = |name: &str| {
@@ -86,9 +133,23 @@ impl Db {
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.clone())
         };
-        if let (Some(cert_pem), Some(key_pem)) = (find("tls_cert"), find("tls_key")) {
-            return Ok(TlsIdentity { cert_pem, key_pem });
+        Ok(find("tls_cert")
+            .zip(find("tls_key"))
+            .map(|(cert_pem, key_pem)| TlsIdentity { cert_pem, key_pem }))
+    }
+
+    /// The server's TLS certificate and key, created on first use and kept
+    /// in the database: a backup of the file keeps the identity that phones
+    /// have pinned.
+    pub async fn tls_identity(&self) -> ServerResult<TlsIdentity> {
+        if let Some(identity) = self.stored_tls_identity().await? {
+            return Ok(identity);
         }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(internal)?;
         let identity = TlsIdentity::generate()?;
         for (key, value) in [
             ("tls_cert", &identity.cert_pem),
@@ -237,12 +298,20 @@ impl HouseholdRepository for Db {
 #[async_trait]
 impl RecordRepository for Db {
     async fn store_newer(&self, household_id: Uuid, records: &[SyncRecord]) -> ServerResult<usize> {
-        let _writing = self.write.lock().await;
-        let mut tx = self.pool.begin().await.map_err(internal)?;
-        let mut seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM records")
-            .fetch_one(&mut *tx)
+        // IMMEDIATE takes SQLite's write lock at once, which serialises
+        // record writes: change numbers are handed out in commit order. A
+        // transaction that began by reading would be refused when it came
+        // to write, had any other connection written in between.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(internal)?;
+        let mut seq: i64 =
+            sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq'")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(internal)?;
         let household = household_id.to_string();
         let mut accepted = 0;
         for record in records {
@@ -272,6 +341,11 @@ impl RecordRepository for Db {
                 accepted += 1;
             }
         }
+        sqlx::query("UPDATE meta SET value = ?1 WHERE key = 'seq'")
+            .bind(seq.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
         Ok(accepted)
     }
@@ -626,14 +700,137 @@ mod tests {
         let path = path.to_str().unwrap();
         let ana = a_user("ana");
         let identity = {
-            let db = Db::open(path).await.unwrap();
+            let db = Db::open(path, true).await.unwrap();
             UserRepository::insert(&db, &ana).await.unwrap();
             db.tls_identity().await.unwrap()
         };
-        let db = Db::open(path).await.unwrap();
+        let db = Db::open(path, false).await.unwrap();
         assert_eq!(db.find_by_username("ana").await.unwrap(), Some(ana));
         assert_eq!(db.tls_identity().await.unwrap(), identity);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A directory of its own for a database file.
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larder-server-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_only_created_when_asked() {
+        let dir = temp_dir();
+        let path = dir.join("server.db");
+        assert!(Db::open(path.to_str().unwrap(), false).await.is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_database_and_its_side_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let path = dir.join("server.db");
+        let db = Db::open(path.to_str().unwrap(), true).await.unwrap();
+        UserRepository::insert(&db, &a_user("ana")).await.unwrap();
+        for file in std::fs::read_dir(&dir).unwrap() {
+            let file = file.unwrap();
+            let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{:?}", file.file_name());
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_leaves_everything_in_the_database_file() {
+        let dir = temp_dir();
+        let path = dir.join("server.db");
+        let ana = a_user("ana");
+        let db = Db::open(path.to_str().unwrap(), true).await.unwrap();
+        UserRepository::insert(&db, &ana).await.unwrap();
+        db.close().await.unwrap();
+        // What the documented backup does: copy the one file.
+        let copy = dir.join("copy.db");
+        std::fs::copy(&path, &copy).unwrap();
+        let restored = Db::open(copy.to_str().unwrap(), false).await.unwrap();
+        assert_eq!(restored.find_by_username("ana").await.unwrap(), Some(ana));
+        drop(restored);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_backup_of_a_running_database_holds_its_data() {
+        let dir = temp_dir();
+        let ana = a_user("ana");
+        let db = Db::open(dir.join("server.db").to_str().unwrap(), true)
+            .await
+            .unwrap();
+        UserRepository::insert(&db, &ana).await.unwrap();
+        let backup = dir.join("backup.db");
+        db.backup_to(backup.to_str().unwrap()).await.unwrap();
+        // An existing file is never written over.
+        assert!(db.backup_to(backup.to_str().unwrap()).await.is_err());
+        let restored = Db::open(backup.to_str().unwrap(), false).await.unwrap();
+        assert_eq!(restored.find_by_username("ana").await.unwrap(), Some(ana));
+        drop((db, restored));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pushes_and_other_writes_at_once_all_succeed() {
+        let dir = temp_dir();
+        let db = Db::open(dir.join("server.db").to_str().unwrap(), true)
+            .await
+            .unwrap();
+        let home = a_household(&db, "CODE").await;
+        let ana = a_user("ana");
+        UserRepository::insert(&db, &ana).await.unwrap();
+        let mut writes = tokio::task::JoinSet::new();
+        for n in 0..40u128 {
+            let (db, household, user) = (db.clone(), home.id, ana.id);
+            writes.spawn(async move {
+                let session = Session {
+                    user_id: user,
+                    created_at: 0,
+                    last_used_at: 0,
+                };
+                db.create(&format!("token{n}"), &session).await?;
+                db.store_newer(household, &[record(n + 1, 10)]).await
+            });
+        }
+        let stored: Vec<_> = writes.join_all().await;
+        assert!(stored.iter().all(|s| *s == Ok(1)), "{stored:?}");
+        // Forty changes, forty distinct numbers in a row.
+        let seqs: Vec<i64> = db
+            .changed_since(home.id, 0, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|change| change.seq)
+            .collect();
+        assert_eq!(seqs, (1..=40).collect::<Vec<i64>>());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_change_number_is_never_given_twice() {
+        let db = db().await;
+        let home = a_household(&db, "CODE").await;
+        db.store_newer(home.id, &[record(1, 10), record(2, 10)])
+            .await
+            .unwrap();
+        // The record holding the highest number goes away, as a purge of
+        // old tombstones would make it.
+        sqlx::query("DELETE FROM records WHERE seq = 2")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.store_newer(home.id, &[record(3, 10)]).await.unwrap();
+        let last = db.changed_since(home.id, 1, 10).await.unwrap();
+        assert_eq!(last[0].seq, 3);
     }
 }
