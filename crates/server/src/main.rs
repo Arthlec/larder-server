@@ -39,8 +39,22 @@ async fn run() -> Result<(), String> {
     // with the fingerprint of a certificate no server uses.
     match args.as_slice() {
         [] => serve(config).await,
-        ["fingerprint"] => {
+        ["fingerprint" | "new-generation" | "reset-certificate"]
+        | ["backup" | "revoke-sessions", _] => {
             let db = existing(&config).await?;
+            let result = on_database(&db, &args).await;
+            // Like the server when it stops: nothing left beside the file.
+            let _ = db.close().await;
+            result
+        }
+        _ => Err(format!("unknown command\n{USAGE}")),
+    }
+}
+
+/// A command about the database of a server, which may be running.
+async fn on_database(db: &Db, args: &[&str]) -> Result<(), String> {
+    match args {
+        ["fingerprint"] => {
             let identity = db
                 .stored_tls_identity()
                 .await
@@ -50,44 +64,36 @@ async fn run() -> Result<(), String> {
                 )?;
             let hex = identity.fingerprint().map_err(|e| format!("{e:?}"))?;
             println!("{}", display_fingerprint(&hex));
-            Ok(())
         }
         ["backup", file] => {
-            let db = existing(&config).await?;
             db.backup_to(file).await.map_err(|e| match e {
                 ServerError::Conflict(reason) => reason,
                 other => format!("cannot write {file}: {other:?}"),
             })?;
             println!("backup written to {file}");
-            Ok(())
         }
         ["revoke-sessions", username] => {
-            let db = existing(&config).await?;
-            let state = AppState::new(db, Arc::new(Argon2Hasher::new()), false);
+            let state = AppState::new(db.clone(), Arc::new(Argon2Hasher::new()), false);
             let count = state
                 .auth
                 .revoke_sessions(username)
                 .await
                 .map_err(|e| e.to_string())?;
             println!("{username} signed out of {count} device(s)");
-            Ok(())
         }
         ["new-generation"] => {
-            let db = existing(&config).await?;
             db.new_generation().await.map_err(|e| format!("{e:?}"))?;
             println!("every phone will sync from scratch the next time it connects");
-            Ok(())
         }
         ["reset-certificate"] => {
-            let db = existing(&config).await?;
             db.reset_tls_identity()
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             println!("a new certificate will be made on the next start");
-            Ok(())
         }
-        _ => Err(format!("unknown command\n{USAGE}")),
+        _ => unreachable!("only called for the commands above"),
     }
+    Ok(())
 }
 
 /// The database of the running server, for a command about it.

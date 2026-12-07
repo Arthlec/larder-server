@@ -1,0 +1,18 @@
+name: Advisories
+
+# Known vulnerabilities in the dependencies. An advisory is news about the
+# world, not about a change, so this runs on a schedule and does not block
+# pull requests.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

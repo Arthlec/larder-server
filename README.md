@@ -133,7 +133,7 @@ Done:
 
 - [x] Accounts, households with invite codes
 - [x] Record sync with last-write-wins and tombstones
-- [x] Zero-configuration start (embedded database, generated signing secret)
+- [x] Zero-configuration start (embedded database, generated certificate)
 - [x] Option to close registration
 - [x] HTTPS with a self-signed certificate pinned by the app
 - [x] Limit sign-in attempts
@@ -151,7 +151,8 @@ Ideas for later:
 - [ ] Push changes to connected devices in real time (WebSocket or server-sent events) instead of waiting for the next sync
 - [x] A backup command (`larder-server backup <file>`)
 - [ ] Scheduled backups and a restore command
-- [ ] Purge old tombstones
+- [ ] Purge old tombstones (deleted records are kept for good, so that a phone long offline still learns of the deletion)
+- [ ] Limit attempts per client when run behind a container's port forwarding, where every client shows the same address and the per-address limits act as one shared limit
 - [ ] PostgreSQL as an alternative database, for hosting many households
 - [ ] Sign in with an external provider (OAuth)
 - [ ] Server-side support for future app features: meal plans, shared food-waste statistics, push notifications for expiring food
