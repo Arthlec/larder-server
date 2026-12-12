@@ -16,7 +16,7 @@ What it deliberately does not do: talk to recipe websites (the app does that its
 
 ## Status
 
-Done and covered by 105 automated tests, including end-to-end tests of the HTTP API and of the HTTPS listener. Also verified with the app's own sync client: two simulated devices sharing a pantry, a shopping list, a hand-written recipe and a favourite.
+Done and covered by automated tests, including end-to-end tests of the HTTP API and of the HTTPS listener. Also verified with the app's own sync client: two simulated devices sharing a pantry, a shopping list, a hand-written recipe and a favourite.
 
 The container image is verified with Podman: it builds (88 MB), runs as an unprivileged user, keeps accounts and data across restarts and re-created containers, and stops cleanly on `podman stop`. The server has only been run on Linux.
 
