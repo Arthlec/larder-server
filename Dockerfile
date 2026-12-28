@@ -16,7 +16,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p larder-server \
     && cp target/release/larder-server /larder-server
 
-FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM docker.io/library/debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN useradd --system --uid 10001 --home-dir /data larder \
     && mkdir /data && chown larder:larder /data
 COPY --from=build /larder-server /usr/local/bin/larder-server
